@@ -1,0 +1,310 @@
+openapi: 3.0.3
+info:
+  title: Payment Processing System API
+  version: 1.0.0
+  description: |
+    Payment processing API with idempotent payment creation, async processing, and webhook handling.
+servers:
+  - url: http://localhost:3000
+    description: Local server
+
+tags:
+  - name: Health
+  - name: Payments
+  - name: Webhook
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Health check
+      operationId: healthCheck
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example:
+                status: ok
+
+  /payments:
+    post:
+      tags: [Payments]
+      summary: Create payment
+      description: |
+        Creates a new payment in `PENDING` state and enqueues async processing.
+        Uses `Idempotency-Key` to return the same payment for duplicate requests.
+      operationId: createPayment
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePaymentRequest"
+            examples:
+              valid:
+                value:
+                  amount: 1299
+      responses:
+        "201":
+          description: Payment created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+        "200":
+          description: Duplicate idempotent request; existing payment returned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                missingIdempotency:
+                  value:
+                    message: Idempotency-Key header is required
+                invalidAmount:
+                  value:
+                    message: Amount must be greater than 0
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /payments/{id}:
+    get:
+      tags: [Payments]
+      summary: Get payment by ID
+      operationId: getPayment
+      parameters:
+        - $ref: "#/components/parameters/PaymentIdPath"
+      responses:
+        "200":
+          description: Payment found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+        "404":
+          description: Payment not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: Payment not found
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /webhook:
+    post:
+      tags: [Webhook]
+      summary: Process payment webhook event
+      description: |
+        Handles asynchronous payment status updates.
+        Webhook events are de-duplicated by `eventId`.
+      operationId: handleWebhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookRequest"
+            examples:
+              success:
+                value:
+                  eventId: evt-1001
+                  paymentId: 66488d5f66f97fbe3e4a5e01
+                  status: SUCCESS
+                  gatewayReference: gw_abc_123
+              failed:
+                value:
+                  eventId: evt-1002
+                  paymentId: 66488d5f66f97fbe3e4a5e01
+                  status: FAILED
+                  reason: Insufficient funds
+      responses:
+        "200":
+          description: Webhook processed (or duplicate/conflict handled idempotently)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookResponse"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                missingFields:
+                  value:
+                    message: eventId, paymentId and status are required
+                unsupportedStatus:
+                  value:
+                    message: Unsupported webhook status
+        "404":
+          description: Payment not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: Payment not found
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique key for idempotent payment creation requests
+      schema:
+        type: string
+    PaymentIdPath:
+      name: id
+      in: path
+      required: true
+      description: MongoDB ObjectId of the payment
+      schema:
+        type: string
+
+  schemas:
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: ok
+      required: [status]
+
+    CreatePaymentRequest:
+      type: object
+      properties:
+        amount:
+          type: number
+          minimum: 1
+          example: 1299
+      required: [amount]
+
+    PaymentStatus:
+      type: string
+      enum: [PENDING, PROCESSING, SUCCESS, FAILED]
+
+    Payment:
+      type: object
+      properties:
+        _id:
+          type: string
+          example: 66488d5f66f97fbe3e4a5e01
+        amount:
+          type: number
+          example: 1299
+        status:
+          $ref: "#/components/schemas/PaymentStatus"
+        idempotencyKey:
+          type: string
+          example: pay-req-1001
+        attempts:
+          type: integer
+          minimum: 0
+          example: 0
+        gatewayReference:
+          type: string
+          nullable: true
+          example: gw_abc_123
+        failureReason:
+          type: string
+          nullable: true
+          example: Gateway rejected transaction
+        lastWebhookEventId:
+          type: string
+          nullable: true
+          example: evt-1001
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - _id
+        - amount
+        - status
+        - idempotencyKey
+        - attempts
+        - createdAt
+        - updatedAt
+
+    WebhookStatus:
+      type: string
+      enum: [SUCCESS, FAILED, PROCESSING]
+
+    WebhookRequest:
+      type: object
+      properties:
+        eventId:
+          type: string
+          example: evt-1001
+        paymentId:
+          type: string
+          example: 66488d5f66f97fbe3e4a5e01
+        status:
+          $ref: "#/components/schemas/WebhookStatus"
+        reason:
+          type: string
+          nullable: true
+          example: Insufficient funds
+        gatewayReference:
+          type: string
+          nullable: true
+          example: gw_abc_123
+      required:
+        - eventId
+        - paymentId
+        - status
+
+    WebhookResponse:
+      type: object
+      properties:
+        duplicate:
+          type: boolean
+          example: false
+        conflict:
+          type: boolean
+          example: false
+        payment:
+          $ref: "#/components/schemas/Payment"
+      required:
+        - duplicate
+        - conflict
+        - payment
+
+    ErrorResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: Internal server error
+      required: [message]
